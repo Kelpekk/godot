@@ -33,6 +33,7 @@
 #include "core/config/project_settings.h"
 #include "core/input/input.h"
 #include "core/io/dir_access.h"
+#include "core/io/file_access.h"
 #include "core/io/json.h"
 #include "core/io/resource_loader.h"
 #include "core/math/expression.h"
@@ -46,6 +47,7 @@
 #include "editor/editor_interface.h"
 #include "editor/editor_node.h"
 #include "editor/editor_string_names.h"
+#include "editor/file_system/editor_file_system.h"
 #include "editor/gui/editor_toaster.h"
 #include "editor/inspector/editor_context_menu_plugin.h"
 #include "editor/inspector/editor_inspector.h"
@@ -61,6 +63,7 @@
 #include "scene/gui/rich_text_label.h"
 #include "scene/gui/split_container.h"
 #include "scene/main/scene_tree.h"
+#include "scene/resources/packed_scene.h"
 #include "scene/resources/style_box_flat.h"
 #include "servers/rendering/rendering_server.h"
 
@@ -1156,12 +1159,87 @@ static Node *_find_node_for_script(Node *p_base, Node *p_current, const Ref<Scri
 	return nullptr;
 }
 
+// Scenes whose files reference the script, from what the editor's file system already knows.
+static void _find_scenes_using_script(EditorFileSystemDirectory *p_dir, const String &p_script_path, Vector<String> &r_scenes) {
+	if (!p_dir) {
+		return;
+	}
+	for (int i = 0; i < p_dir->get_subdir_count(); i++) {
+		_find_scenes_using_script(p_dir->get_subdir(i), p_script_path, r_scenes);
+	}
+	for (int i = 0; i < p_dir->get_file_count(); i++) {
+		if (p_dir->get_file_type(i) == SNAME("PackedScene") && p_dir->get_file_deps(i).has(p_script_path)) {
+			r_scenes.push_back(p_dir->get_file_path(i));
+		}
+	}
+}
+
+// Loads a scene that uses the script. If several do, the one named like the script wins
+// (`player.tscn` for `player.gd`), as that's usually the scene the script was written for.
+void ScriptTextEditor::_load_owner_scene() {
+	Ref<Script> script = edited_res;
+	if (script->is_built_in()) {
+		return; // It lives inside its scene, which is open while the script is edited.
+	}
+	Vector<String> scenes;
+	_find_scenes_using_script(EditorFileSystem::get_singleton()->get_filesystem(), script->get_path(), scenes);
+	if (scenes.is_empty()) {
+		return;
+	}
+	String path = scenes[0];
+	for (const String &scene : scenes) {
+		if (scene.get_file().get_basename() == script->get_path().get_file().get_basename()) {
+			path = scene;
+			break;
+		}
+	}
+	Ref<PackedScene> packed_scene = ResourceLoader::load(path);
+	if (packed_scene.is_valid()) {
+		owner_scene.path = path;
+		owner_scene.modified_time = FileAccess::get_modified_time(path);
+		owner_scene.instance = packed_scene->instantiate();
+	}
+}
+
+void ScriptTextEditor::_free_owner_scene() {
+	if (owner_scene.instance) {
+		memdelete(owner_scene.instance);
+	}
+	owner_scene = OwnerScene();
+}
+
+// Drops the loaded scene if its file changed, so it's loaded again when needed. If no scene
+// was found, looks again next time, as the change may have added one.
+void ScriptTextEditor::_on_files_changed() {
+	if (!owner_scene.looked_up) {
+		return;
+	}
+	if (!owner_scene.instance || FileAccess::get_modified_time(owner_scene.path) != owner_scene.modified_time) {
+		_free_owner_scene();
+	}
+}
+
+// The node that completion and symbol lookup treat as `self`: the one with this script in the
+// open scene or, when no open scene has it, in a scene loaded from disk. The GDScript
+// language server does the same.
+Node *ScriptTextEditor::_get_script_base_node() {
+	Ref<Script> script = edited_res;
+	Node *edited_scene = get_tree()->get_edited_scene_root();
+	Node *base = edited_scene ? _find_node_for_script(edited_scene, edited_scene, script) : nullptr;
+	if (base) {
+		return base;
+	}
+
+	if (!owner_scene.looked_up && !EditorFileSystem::get_singleton()->is_scanning()) {
+		owner_scene.looked_up = true;
+		_load_owner_scene();
+	}
+	return owner_scene.instance ? _find_node_for_script(owner_scene.instance, owner_scene.instance, script) : nullptr;
+}
+
 void ScriptTextEditor::_code_complete_script(const String &p_code, List<EditorLanguage::CompletionOption> *r_options, bool &r_force) {
 	Ref<Script> script = edited_res;
-	Node *base = get_tree()->get_edited_scene_root();
-	if (base) {
-		base = _find_node_for_script(base, base, script);
-	}
+	Node *base = _get_script_base_node();
 	String hint;
 	Error err = script->get_language()->get_editor_language()->complete_code(p_code, script->get_path(), base, r_options, r_force, hint);
 
@@ -1199,10 +1277,7 @@ void ScriptTextEditor::_on_caret_moved() {
 void ScriptTextEditor::_lookup_symbol(const String &p_symbol, int p_row, int p_column) {
 	ScriptEditorNavigationMarker::get_singleton()->locate_begin();
 	Ref<Script> script = edited_res;
-	Node *base = get_tree()->get_edited_scene_root();
-	if (base) {
-		base = _find_node_for_script(base, base, script);
-	}
+	Node *base = _get_script_base_node();
 
 	EditorLanguage::LookupResult result;
 	String code_text = code_editor->get_text_editor()->get_text_with_cursor_char(p_row, p_column);
@@ -1320,10 +1395,7 @@ void ScriptTextEditor::_validate_symbol(const String &p_symbol) {
 	CodeEdit *text_edit = code_editor->get_text_editor();
 
 	Ref<Script> script = edited_res;
-	Node *base = get_tree()->get_edited_scene_root();
-	if (base) {
-		base = _find_node_for_script(base, base, script);
-	}
+	Node *base = _get_script_base_node();
 
 	EditorLanguage::LookupResult result;
 	String lc_text = code_editor->get_text_editor()->get_text_for_symbol_lookup();
@@ -1399,10 +1471,7 @@ void ScriptTextEditor::_show_symbol_tooltip(const String &p_symbol, int p_row, i
 	}
 
 	Ref<Script> script = edited_res;
-	Node *base = get_tree()->get_edited_scene_root();
-	if (base) {
-		base = _find_node_for_script(base, base, script);
-	}
+	Node *base = _get_script_base_node();
 
 	EditorLanguage::LookupResult result;
 	String doc_symbol;
@@ -1959,6 +2028,8 @@ void ScriptTextEditor::_notification(int p_what) {
 		case NOTIFICATION_READY: {
 			_apply_project_settings();
 			ProjectSettings::get_singleton()->connect("settings_changed", callable_mp(this, &ScriptTextEditor::_apply_project_settings));
+			EditorNode::get_singleton()->connect("scene_saved", callable_mp(this, &ScriptTextEditor::_on_files_changed).unbind(1));
+			EditorFileSystem::get_singleton()->connect("filesystem_changed", callable_mp(this, &ScriptTextEditor::_on_files_changed));
 		} break;
 		case NOTIFICATION_TRANSLATION_CHANGED: {
 			if (is_ready() && is_visible_in_tree()) {
@@ -2554,10 +2625,7 @@ void ScriptTextEditor::_text_edit_gui_input(const Ref<InputEvent> &p_ev) {
 			allow_rename = ScriptServer::is_global_class(word_at_pos);
 		} else {
 			Ref<Script> script = edited_res;
-			Node *base = get_tree()->get_edited_scene_root();
-			if (base) {
-				base = _find_node_for_script(base, base, script);
-			}
+			Node *base = _get_script_base_node();
 			EditorLanguage::LookupResult result;
 			if (script->get_language()->get_editor_language()->lookup_code(tx->get_text_for_symbol_lookup(), word_at_pos, script->get_path(), base, result) == OK) {
 				open_docs = true;
@@ -2818,6 +2886,7 @@ ScriptTextEditor::ScriptTextEditor() {
 }
 
 ScriptTextEditor::~ScriptTextEditor() {
+	_free_owner_scene();
 	if (!editor_enabled) {
 		memdelete(errors_panel);
 		memdelete(connection_info_dialog);

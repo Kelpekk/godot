@@ -71,6 +71,20 @@ class ScriptTextEditor : public CodeEditorBase {
 
 	List<Connection> missing_connections;
 
+	// A scene from disk that uses this script, so completion and symbol lookup have nodes to
+	// work with when no open scene contains the script.
+	struct OwnerScene {
+		String path;
+		uint64_t modified_time = 0; // Of the file when it was loaded, to notice changes.
+		Node *instance = nullptr;
+		bool looked_up = false;
+	} owner_scene;
+
+	void _load_owner_scene();
+	void _free_owner_scene();
+	void _on_files_changed();
+	Node *_get_script_base_node();
+
 	int inline_color_line = -1;
 	int inline_color_start = -1;
 	int inline_color_end = -1;
